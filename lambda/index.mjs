@@ -712,28 +712,32 @@ async function adminPage(event) {
 
   const [orders, counts] = await Promise.all([scanAll(ORDERS_TABLE), getCounts()]);
 
-  // "This week" is the first delivery week that isn't over yet. Orders before it go
-  // under Earlier, orders after it under Upcoming.
+  // One group per delivery window. "This week" is the first window that isn't over yet;
+  // it and later windows come first (soonest first), then past windows (newest first).
+  // Orders whose date is no longer in any window go under "Other dates".
   const now = today();
-  const weeks = Object.keys(WINDOWS).sort().map((id) => [...WINDOWS[id].dates].sort());
-  const thisWeek = weeks.find((ds) => ds[ds.length - 1] >= now);
-  const weekStart = thisWeek?.[0] ?? now, weekEnd = thisWeek?.[thisWeek.length - 1];
-  const due = [], upcoming = [], earlier = [];
-  for (const o of orders) {
-    const d = o.pickupDate || "";
-    (d < weekStart ? earlier : weekEnd && d <= weekEnd ? due : upcoming).push(o);
-  }
+  const ids = Object.keys(WINDOWS).sort();
+  const datesOf = (id) => [...WINDOWS[id].dates].sort();
+  const isPast = (id) => datesOf(id).at(-1) < now;
+  const thisWeek = ids.find((id) => !isPast(id));
+  const groups = Object.fromEntries(ids.map((id) => [id, []]));
+  const other = [];
+  for (const o of orders) (groups[DATE_TO_WINDOW[o.pickupDate]] ?? other).push(o);
 
   // Locations sort in the order the form lists them.
   const locRank = (o) => { const i = Object.keys(LOCATIONS).indexOf(o.location); return i < 0 ? 99 : i; };
   const byDate = (a, b) => (a.pickupDate || "").localeCompare(b.pickupDate || "");
   const byLoc = (a, b) => locRank(a) - locRank(b);
   const byPlaced = (a, b) => (a.createdAt || "").localeCompare(b.createdAt || "");
-  // Within each section: still to deliver first, then delivered, then cancelled.
+  // Within each group: still to deliver first, then delivered, then cancelled.
+  // This week is sorted by location (for planning the route), others by date.
   const byStatus = (a, b) => (a.cancelled ? 2 : a.delivered ? 1 : 0) - (b.cancelled ? 2 : b.delivered ? 1 : 0);
-  due.sort((a, b) => byStatus(a, b) || byLoc(a, b) || byDate(a, b) || byPlaced(a, b));
-  upcoming.sort((a, b) => byStatus(a, b) || byDate(a, b) || byLoc(a, b) || byPlaced(a, b));
-  earlier.sort((a, b) => byStatus(a, b) || byDate(a, b) || byLoc(a, b) || byPlaced(a, b));
+  for (const id of ids) {
+    groups[id].sort(id === thisWeek
+      ? (a, b) => byStatus(a, b) || byLoc(a, b) || byDate(a, b) || byPlaced(a, b)
+      : (a, b) => byStatus(a, b) || byDate(a, b) || byLoc(a, b) || byPlaced(a, b));
+  }
+  other.sort((a, b) => byStatus(a, b) || byDate(a, b) || byLoc(a, b) || byPlaced(a, b));
 
   const summary = Object.keys(WINDOWS).sort().map((id) => {
     const ds = [...WINDOWS[id].dates].sort();
@@ -784,13 +788,25 @@ ${list.length
 </section>`;
   };
 
+  const range = (id) => { const ds = datesOf(id); return ds.length > 1 ? `${prettyDate(ds[0])} – ${prettyDate(ds.at(-1))}` : prettyDate(ds[0]); };
+  const windowSection = (id) => section(
+    id === thisWeek ? "Due this week" : `Week of ${prettyDate(datesOf(id)[0])}`,
+    `${range(id)} · ${counts[id] || 0} / ${WINDOWS[id].limit} boxes`,
+    groups[id],
+    "No orders for this week yet.",
+  );
+  const upcomingIds = ids.filter((id) => !isPast(id));
+  const pastIds = ids.filter((id) => isPast(id) && groups[id].length).reverse();
+  const windowSections = [
+    ...(upcomingIds.length ? upcomingIds.map(windowSection) : [section("Upcoming", "", [], "There are no more delivery weeks set up.")]),
+    ...pastIds.map(windowSection),
+    ...(other.length ? [section("Other dates", "Not in any delivery week", other, "")] : []),
+  ].join("\n");
+
   return html(200, layout(`${SHOP} – Orders`, `<h2>Orders (${active.length}, ${plural(boxCount(active), "box", "boxes")})</h2>
 <h3>Delivery weeks</h3>
 <div class="scroll"><table><tr><th>Week</th><th>Order by</th><th>Boxes / limit</th></tr>${summary}</table></div>
-${section("Due this week", thisWeek ? `${prettyDate(weekStart)} – ${prettyDate(weekEnd)}` : "", due,
-  thisWeek ? "No orders for this week yet." : "There are no more delivery weeks set up.")}
-${section("Upcoming", weekEnd ? `After ${prettyDate(weekEnd)}` : "", upcoming, "No orders for later weeks yet.")}
-${earlier.length ? section("Earlier", `Before ${prettyDate(weekStart)}`, earlier, "") : ""}
+${windowSections}
 <form method="post" action="/orders"><input type="hidden" name="action" value="signout">
   <button type="submit" class="secondary">Sign out</button></form>
 <script>${ADMIN_JS}</script>`, { wide: true }));
