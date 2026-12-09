@@ -119,7 +119,7 @@ const CSS = `
 
   /* the index card, with cream sheets peeking out behind it */
   .stack{position:relative;max-width:560px;margin:0 auto}
-  .stack.wide{max-width:1000px}
+  .stack.wide{max-width:1600px}
   .stack::before,.stack::after{content:"";position:absolute;inset:6px 4px;border-radius:6px;box-shadow:0 8px 18px rgba(29,26,23,.22)}
   .stack::before{background:var(--cream);transform:rotate(2.6deg)}
   .stack::after{background:#f3e6b0;transform:rotate(-1.8deg)}
