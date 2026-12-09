@@ -2,7 +2,7 @@
 //   GET  /        -> order form (only shows delivery dates whose week is still open)
 //   POST /        -> place an order
 //   GET  /orders  -> order list for your friend (password page until signed in)
-//   POST /orders  -> sign in with the admin password (sets a cookie), sign out, mark delivered / paid, or cancel
+//   POST /orders  -> sign in with the admin password (sets a cookie), sign out, mark delivered / paid, save your own notes, or cancel
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -216,6 +216,9 @@ const CSS = `
   .sortnote{margin:0 0 10px;font-style:italic;font-size:14px;color:var(--brown)}
   .deliv{display:block;margin:0;text-align:center}
   .notes{white-space:pre-wrap;min-width:160px}
+  .mynote{display:block;margin:0;min-width:180px}
+  .mynote textarea{min-height:60px;font-size:14px;padding:6px 8px}
+  .mynote .status{display:block;min-height:1.2em;font-size:12px;color:var(--brown)}
   .deliv input[type=checkbox]{width:22px;height:22px;margin:0;accent-color:var(--crimson);cursor:pointer}
 
   @media (min-width:700px){
@@ -620,6 +623,7 @@ async function ordersPost(event) {
   if (f.action === "signout") return redirect("/orders", [`${COOKIE}=; ${cookieAttrs}; Max-Age=0`]);
   if (Object.hasOwn(FLAGS, f.action ?? "")) return setFlag(event, f, f.action);
   if (f.action === "cancel") return cancelOrder(event, f);
+  if (f.action === "note") return saveNote(event, f);
   if (await tooManyAttempts(event)) {
     return signInPage(`Too many sign-in attempts. Please wait ${ATTEMPT_WINDOW_MIN} minutes and try again.`, 429);
   }
@@ -648,6 +652,31 @@ async function setFlag(event, f, field) {
       ConditionExpression: "attribute_exists(orderId)",
       ExpressionAttributeNames: { "#f": field, "#at": `${field}At` },
       ExpressionAttributeValues: on ? { ":t": true, ":now": new Date().toISOString() } : { ":f": false },
+    }));
+  } catch (e) {
+    if (e.name === "ConditionalCheckFailedException") return html(404, layout("Not found", "<p>Order not found.</p>"));
+    throw e;
+  }
+  return event.headers?.["x-requested-with"] === "fetch"
+    ? { statusCode: 204, headers: SECURITY_HEADERS }
+    : redirect("/orders");
+}
+
+// Your own private note on an order (customers never see it). Saved by the
+// script when you click away from the box (answers 204), or by a plain form post
+// without JavaScript (redirects back). An empty note removes it.
+const NOTE_MAX = 1000;
+async function saveNote(event, f) {
+  if (!(await isSignedIn(event))) return html(401, layout("Signed out", "<p>Please sign in again.</p>"));
+  const orderId = String(f.orderId || "");
+  const note = String(f.bakerNotes || "").replace(/\r\n?/g, "\n").trim().slice(0, NOTE_MAX);
+  try {
+    await db.send(new UpdateCommand({
+      TableName: ORDERS_TABLE,
+      Key: { orderId },
+      UpdateExpression: note ? "SET bakerNotes = :n" : "REMOVE bakerNotes",
+      ConditionExpression: "attribute_exists(orderId)",
+      ...(note ? { ExpressionAttributeValues: { ":n": note } } : {}),
     }));
   } catch (e) {
     if (e.name === "ConditionalCheckFailedException") return html(404, layout("Not found", "<p>Order not found.</p>"));
@@ -758,12 +787,19 @@ async function adminPage(event) {
     <button type="submit" class="secondary small"${o.delivered ? " hidden" : ""} data-who="${esc(`${fullName(o)}'s ${o.boxes}-box order for ${prettyDate(o.pickupDate)}`)}">Cancel</button>
   </form></td>`;
 
+  const noteCell = (o) => `<td><form method="post" action="/orders" class="mynote">
+    <input type="hidden" name="action" value="note"><input type="hidden" name="orderId" value="${esc(o.orderId)}">
+    <textarea name="bakerNotes" maxlength="${NOTE_MAX}" aria-label="My notes: ${esc(fullName(o))}, ${esc(prettyDate(o.pickupDate))}">${esc(o.bakerNotes)}</textarea>
+    <span class="status" aria-live="polite"></span>
+    <noscript><button type="submit" class="secondary small">Save</button></noscript>
+  </form></td>`;
+
   const rows = (list) => list.map((o) => `<tr${o.cancelled ? ' class="cancelled"' : o.delivered ? ' class="done"' : ""}>
   ${flagCell(o, "delivered")}${flagCell(o, "paid")}<td>${esc(PAY_TYPES[o.paymentType] || "")}</td>
   <td>${esc(prettyDate(o.pickupDate))}</td><td>${esc(o.boxes ?? "")}</td><td>${esc(fullName(o))}</td>
   <td>${esc(o.phone || o.contact)}${o.contactPref ? ` (${esc(CONTACT_PREFS[o.contactPref])})` : ""}</td>
   <td>${esc(o.location === "home" ? `Home: ${o.address}` : LOCATIONS[o.location] || "")}</td>
-  <td class="notes">${esc(o.notes)}</td>
+  <td class="notes">${esc(o.notes)}</td>${noteCell(o)}
   <td>${esc(new Date(o.createdAt).toLocaleString("en-US", { timeZone: TZ }))}</td>
   ${cancelCell(o)}</tr>`).join("");
 
@@ -783,7 +819,7 @@ async function adminPage(event) {
     return `<section>
 <div class="sechead"><h2>${esc(title)}</h2>${dates ? `<span class="dates">${esc(dates)}</span>` : ""}<span class="sub">${counts}</span></div>
 ${list.length
-  ? `<div class="scroll"><table><tr><th>Delivered</th><th>Paid</th><th>Pays with</th><th>Delivery</th><th>Boxes</th><th>Name</th><th>Phone</th><th>Location</th><th>Notes</th><th>Placed</th><th></th></tr>${rows(list)}</table></div>`
+  ? `<div class="scroll"><table><tr><th>Delivered</th><th>Paid</th><th>Pays with</th><th>Delivery</th><th>Boxes</th><th>Name</th><th>Phone</th><th>Location</th><th>Customer notes</th><th>My notes</th><th>Placed</th><th></th></tr>${rows(list)}</table></div>`
   : `<p class="sortnote">${esc(emptyText)}</p>`}
 </section>`;
   };
@@ -849,6 +885,34 @@ const ADMIN_JS = `
         box.disabled = false;
       }
     });
+  });
+
+  // Save your own note when you click away from its box (only if it changed).
+  document.querySelectorAll("form.mynote").forEach((form) => {
+    const text = form.querySelector("textarea");
+    const status = form.querySelector(".status");
+    let saved = text.value;
+    const save = async () => {
+      if (text.value === saved) return;
+      const value = text.value;
+      status.textContent = "Saving…";
+      try {
+        const r = await fetch(form.getAttribute("action"), {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", "x-requested-with": "fetch" },
+          body: new URLSearchParams(new FormData(form)),
+        });
+        if (!r.ok) throw new Error(r.status === 401 ? "You've been signed out. Please reload and sign in." : "Couldn't save. Please try again.");
+        saved = value;
+        status.textContent = "Saved";
+      } catch (e) {
+        status.textContent = "Not saved";
+        alert(e instanceof TypeError ? "Couldn't save your note. Check your connection." : e.message);
+      }
+    };
+    text.addEventListener("change", save);
+    text.addEventListener("input", () => { status.textContent = text.value === saved ? "" : "Not saved yet"; });
+    form.addEventListener("submit", (e) => { e.preventDefault(); save(); });
   });
 
   // Cancelling can't be undone, so ask first.
